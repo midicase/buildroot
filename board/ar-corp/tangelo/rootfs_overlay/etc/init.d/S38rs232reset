@@ -1,0 +1,97 @@
+#!/bin/sh
+#
+# Factory reset from the user RS232 port: boot with DB9 pins 2 (RX) and 3 (TX)
+# jumpered and the unit resets everything, network included, then carries on
+# booting at the defaults (192.168.1.7, shown on the LCD).
+#
+# Runs before S39arconfig so that S39, S40network, dropbear, lighttpd and
+# arsystem all start from the defaults, with no second reboot.
+#
+# - Skipped on units with /no-rs232 on p1 (the reference design, where
+#   MIO50/51 go to other devices). p1 is kept by updates and factory resets.
+# - One reset per jumper insertion: /var/lib/rs232reset.done is written on a
+#   reset and removed by the first boot that finds the jumper out. ar_updater
+#   carries it over; factory_reset.sh leaves it.
+# - The jumper is told apart from a connected device by arsystem
+#   --rs232-loopback (rs232.cpp): echoed data and a returned break.
+#
+# Must never fail or hold up the boot.
+
+DAEMON="/usr/sbin/arsystem"
+RESET="/usr/sbin/factory_reset.sh"
+TTY="/dev/ttyPS1"
+BOOT_PART="/dev/mmcblk0p1"
+FLAG="no-rs232"
+DONE="/var/lib/rs232reset.done"
+
+log() {
+	echo "rs232reset: $*"
+	logger -t rs232reset "$*" 2>/dev/null
+}
+
+# True if p1 carries the no-RS232 flag. Mounted read-only, only for the check.
+no_rs232() {
+	local mnt rc=1
+	mnt=$(mktemp -d) || return 1
+	if mount -t vfat -o ro "$BOOT_PART" "$mnt" 2>/dev/null; then
+		[ -e "$mnt/$FLAG" ] && rc=0
+		umount "$mnt"
+	fi
+	rmdir "$mnt"
+	return $rc
+}
+
+# RS232_INVALIDn (MIO48): 0 when the transceiver sees no valid RS232 level on
+# its receiver, i.e. nothing is plugged in. Unknown counts as "maybe".
+nothing_connected() {
+	local v
+	v=$(gpioget gpiochip1 48 2>/dev/null) || return 1
+	[ "$v" = "0" ]
+}
+
+start() {
+	[ -c "$TTY" ] || return 0
+	[ -x "$DAEMON" ] && [ -x "$RESET" ] || return 0
+	if no_rs232; then
+		echo "rs232reset: $FLAG on p1, skipping"
+		return 0
+	fi
+	# An arsystem without the flag would fall into its daemon loop and hang
+	# the boot here (see S39arconfig).
+	grep -q -- "--rs232-loopback" "$DAEMON" 2>/dev/null || return 0
+
+	if nothing_connected; then
+		rm -f "$DONE"
+		return 0
+	fi
+
+	"$DAEMON" --rs232-loopback >/dev/null 2>&1
+	case $? in
+	0)	;;
+	1)	rm -f "$DONE"; return 0 ;;
+	*)	log "RS232 port check failed, skipping"; return 0 ;;
+	esac
+
+	if [ -e "$DONE" ]; then
+		log "RS232 loopback still fitted; already reset, remove it to allow another"
+		return 0
+	fi
+
+	log "RS232 loopback found: factory reset"
+	: > "$DONE"
+	sync
+	"$RESET" -y --no-reboot
+}
+
+case "$1" in
+  start)
+	start
+	;;
+  stop|restart|reload)
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
+
+exit 0
