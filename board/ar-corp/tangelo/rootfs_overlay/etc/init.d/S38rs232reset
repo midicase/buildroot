@@ -9,6 +9,7 @@
 #
 # - Skipped on units with /no-rs232 on p1 (the reference design, where
 #   MIO50/51 go to other devices). p1 is kept by updates and factory resets.
+#   Such units also get /run/no-rs232, which stops arsystem's info messages.
 # - One reset per jumper insertion: /var/lib/rs232reset.done is written on a
 #   reset and removed by the first boot that finds the jumper out. ar_updater
 #   carries it over; factory_reset.sh leaves it.
@@ -54,6 +55,8 @@ start() {
 	[ -x "$DAEMON" ] && [ -x "$RESET" ] || return 0
 	if no_rs232; then
 		echo "rs232reset: $FLAG on p1, skipping"
+		# For arsystem, which keeps its RS232 info messages off the port too.
+		: > /run/no-rs232
 		return 0
 	fi
 	# An arsystem without the flag would fall into its daemon loop and hang
