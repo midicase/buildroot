@@ -81,6 +81,8 @@ start() {
 	: > "$DONE"
 	sync
 	"$RESET" -y --no-reboot
+	# The reset cleared /var/log, taking the line above with it.
+	log "factory reset from the RS232 loopback done"
 }
 
 case "$1" in
