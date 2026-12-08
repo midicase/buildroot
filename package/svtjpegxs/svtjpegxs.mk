@@ -4,9 +4,9 @@
 #
 ################################################################################
 
-# v0.9.0-59, matching the rumo repo's SVT-JPEG-XS submodule pin. Its head commit is the
-# FFmpeg 8.1 MPEG-TS update, which is what the FFmpeg pin above expects.
-SVTJPEGXS_VERSION = 8e50180ad909a0bdcdf91b462c64033f0fe3e112
+# v0.10.0, matching the rumo repo's SVT-JPEG-XS submodule pin. FFmpeg compiles in this
+# version's CPU_FLAGS_ALL, so rebuild ffmpeg (ffmpeg-dirclean) whenever this moves.
+SVTJPEGXS_VERSION = 01bc7cc7123d2e4a3e330632fabec873f3cee62b
 SVTJPEGXS_SITE = $(call github,OpenVisualCloud,SVT-JPEG-XS,$(SVTJPEGXS_VERSION))
 
 SVTJPEGXS_INSTALL_STAGING = YES

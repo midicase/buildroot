@@ -17,7 +17,7 @@ budget is still skipped, so a genuinely dropped segment does not stall the strea
 diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
 --- a/libavformat/dashdec.c
 +++ b/libavformat/dashdec.c
-@@ -118,8 +118,14 @@
+@@ -121,8 +121,14 @@
      uint32_t init_sec_buf_read_offset;
      int64_t cur_timestamp;
      int is_restart_needed;
@@ -32,7 +32,7 @@ diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
  typedef struct DASHContext {
      const AVClass *class;
      char *base_url;
-@@ -1833,10 +1839,38 @@
+@@ -1951,7 +1957,35 @@
                  ret = AVERROR_EXIT;
                  goto end;
              }
@@ -43,6 +43,7 @@ diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
 +             * demuxer spins through segment numbers as fast as the network allows and never
 +             * recovers. Wait for the segment we actually want to be published instead, and only
 +             * fall through to skipping it once it is late enough to be genuinely missing.
++             * These waits do not count toward max_reload; a segment skipped after them does.
 +             */
 +            if (c->is_live && v->fragment_duration > 0 && v->fragment_timescale > 0 &&
 +                v->edge_retries < DASH_EDGE_MAX_RETRIES) {
@@ -64,9 +65,13 @@ diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
 +            }
              av_log(v->parent, AV_LOG_WARNING, "Failed to open fragment of playlist\n");
 +            v->edge_retries = 0;
-             v->cur_seq_no++;
+             if (++v->n_open_failures > c->max_reload) {
+                 av_log(v->parent, AV_LOG_ERROR,
+                        "Reached max consecutive fragment open failures (%d), giving up\n",
+@@ -1963,6 +1997,7 @@
              goto restart;
          }
+         v->n_open_failures = 0;
 +        v->edge_retries = 0;
      }
  

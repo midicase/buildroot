@@ -1,0 +1,65 @@
+diff --git a/libavcodec/libsvtjpegxsdec.c b/libavcodec/libsvtjpegxsdec.c
+--- a/libavcodec/libsvtjpegxsdec.c
++++ b/libavcodec/libsvtjpegxsdec.c
+@@ -120,7 +120,10 @@
+         avctx->width != svt_dec->config.width || avctx->height != svt_dec->config.height) {
+         avctx->pix_fmt = ret;
+ 
+-        ret = ff_set_dimensions(avctx, svt_dec->config.width, svt_dec->config.height);
++        /* config holds the proxy (already reduced) size; ff_set_dimensions
++         * applies lowres itself, so hand it the full size. */
++        ret = ff_set_dimensions(avctx, svt_dec->config.width  << avctx->lowres,
++                                       svt_dec->config.height << avctx->lowres);
+         if (ret < 0) {
+             av_log(avctx, AV_LOG_ERROR, "ff_set_dimensions failed, err=%d\n", ret);
+             return ret;
+@@ -140,7 +143,7 @@
+     }
+ 
+     if (avctx->skip_frame == AVDISCARD_ALL)
+-        return 0;
++        return avpkt->size;
+ 
+     svt_dec->input.bitstream.buffer = avpkt->data;
+     svt_dec->input.bitstream.allocation_size = avpkt->size;
+@@ -184,7 +187,8 @@
+ {
+     SvtJpegXsDecodeContext* svt_dec = avctx->priv_data;
+ 
+-    svt_jpeg_xs_decoder_close(&svt_dec->decoder);
++    if (svt_dec->decoder_initialized)
++        svt_jpeg_xs_decoder_close(&svt_dec->decoder);
+ 
+     return 0;
+ }
+diff --git a/libavformat/mpegts.c b/libavformat/mpegts.c
+--- a/libavformat/mpegts.c
++++ b/libavformat/mpegts.c
+@@ -1051,10 +1051,24 @@
+         pkt->size >= 8 && memcmp(pkt->data + 4, "jxes", 4) == 0)
+     {
+         uint32_t header_size = AV_RB32(pkt->data);
+-        if (header_size > pkt->size) {
++        // Some encoders (Artel) write the box length of the whole access
++        // unit here rather than of the header, so trust the field only when
++        // the codestream's SOC marker follows it, and otherwise look for SOC
++        // within the header.
++        if (header_size > pkt->size - 2 ||
++            AV_RB16(pkt->data + header_size) != 0xFF10 /* SOC */) {
++            header_size = 0;
++            for (int i = 8; i < FFMIN(pkt->size - 1, 256); i++) {
++                if (AV_RB16(pkt->data + i) == 0xFF10) {
++                    header_size = i;
++                    break;
++                }
++            }
++        }
++        if (!header_size) {
+             av_log(pes->stream, AV_LOG_WARNING,
+-                   "Invalid JPEG-XS header size %"PRIu32" > packet size %d\n",
+-                   header_size, pkt->size);
++                   "No JPEG-XS codestream after the jxes header (header size %"PRIu32", packet size %d)\n",
++                   AV_RB32(pkt->data), pkt->size);
+             pes->flags |= AV_PKT_FLAG_CORRUPT;
+         } else {
+             pkt->data += header_size;

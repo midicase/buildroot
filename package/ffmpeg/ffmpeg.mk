@@ -6,7 +6,7 @@
 
 # Pinned to the same commit as the rumo repo's FFmpeg submodule, so the buildroot
 # image and the native build are the same FFmpeg. Move both together.
-FFMPEG_VERSION = 74cfcd1c6912f3cdd74d0ba58c316b04a11691f0
+FFMPEG_VERSION = b591b1fc0f69af869a2462963b96ef8aeeb456b6
 FFMPEG_SITE = https://git.ffmpeg.org/ffmpeg.git
 FFMPEG_SITE_METHOD = git
 FFMPEG_INSTALL_STAGING = YES
