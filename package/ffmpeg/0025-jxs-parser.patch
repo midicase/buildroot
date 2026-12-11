@@ -1,0 +1,153 @@
+JPEG XS parser (vista VT #199): scan for the EOC marker with memchr(0xFF) instead of byte by byte, and end each
+frame at SOC + Lcod (from the picture header, checked against the EOC there) instead of at the next SOC, so a frame
+reaches the decoder as soon as its last byte arrives. A short (lossy) frame still ends at its EOC, and a stream whose
+Lcod misses goes back to marker scanning. Bit-exact on every JPEG XS capture tested.
+
+diff --git a/libavcodec/jpegxs_parser.c b/libavcodec/jpegxs_parser.c
+--- a/libavcodec/jpegxs_parser.c
++++ b/libavcodec/jpegxs_parser.c
+@@ -16,6 +16,9 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#include <string.h>
++
++#include "libavutil/intreadwrite.h"
+ #include "libavutil/mem.h"
+ 
+ #include "bytestream.h"
+@@ -28,8 +31,46 @@ typedef struct JPEGXSParseContext {
+     ParseContext pc;
+ 
+     int eoc_found;
++
++    /* The picture header's Lcod is the size of the codestream from SOC to EOC,
++     * so a frame can be cut as soon as its last byte is in, instead of when the
++     * next SOC shows up a frame later. */
++    int64_t frame_pos;  ///< bytes of the current frame ahead of this buffer
++    uint8_t hdr[32];    ///< the frame's first bytes, up to Lcod
++    int hdr_len;
++    int64_t lcod;       ///< 0 while still reading the header, -1 when it gives none
++    int lcod_off;       ///< set once an Lcod has missed its EOC: scan for markers from then on
+ } JPEGXSParseContext;
+ 
++/* Reads Lcod once enough of the header is in: SOC, CAP (marker, Lcap, body), then PIH (marker, Lpih, Lcod). */
++static void jpegxs_read_lcod(JPEGXSParseContext *jpegxs)
++{
++    const uint8_t *h = jpegxs->hdr;
++    int lcap, need;
++
++    if (jpegxs->hdr_len < 6)
++        return;
++    if (AV_RB16(h + 2) != JPEGXS_MARKER_CAP) {
++        jpegxs->lcod = -1;
++        return;
++    }
++    lcap = AV_RB16(h + 4);
++    need = 4 + lcap + 8;
++    if (lcap < 2 || need > sizeof(jpegxs->hdr)) {
++        jpegxs->lcod = -1;
++        return;
++    }
++    if (jpegxs->hdr_len < need)
++        return;
++    if (AV_RB16(h + 4 + lcap) != JPEGXS_MARKER_PIH) {
++        jpegxs->lcod = -1;
++        return;
++    }
++    jpegxs->lcod = AV_RB32(h + 8 + lcap);
++    if (jpegxs->lcod < need + 2) // 0 is "not given"; anything else this small is wrong
++        jpegxs->lcod = -1;
++}
++
+ /**
+  * Find the end of the current frame in the bitstream.
+  * @return the position of the first byte of the next frame, or -1
+@@ -50,11 +91,58 @@ static int jpegxs_find_frame_end(JPEGXSParseContext *jpegxs, const uint8_t *buf,
+             if ((uint16_t)state == JPEGXS_MARKER_SOC) {
+                 i++;
+                 pic_found = 1;
++                jpegxs->frame_pos = 2 - i;
++                jpegxs->hdr[0] = JPEGXS_MARKER_SOC >> 8;
++                jpegxs->hdr[1] = JPEGXS_MARKER_SOC & 0xFF;
++                jpegxs->hdr_len = 2;
++                jpegxs->lcod = jpegxs->lcod_off ? -1 : 0;
+                 break;
+             }
+         }
+     }
+ 
++    if (pic_found && jpegxs->lcod == 0) {
++        while (jpegxs->hdr_len < sizeof(jpegxs->hdr) && jpegxs->hdr_len - jpegxs->frame_pos < buf_size) {
++            jpegxs->hdr[jpegxs->hdr_len] = buf[jpegxs->hdr_len - jpegxs->frame_pos];
++            jpegxs->hdr_len++;
++        }
++        jpegxs_read_lcod(jpegxs);
++        if (jpegxs->lcod == 0 && jpegxs->hdr_len == sizeof(jpegxs->hdr))
++            jpegxs->lcod = -1;
++    }
++
++    // A frame that lost data ends short of its Lcod. MPEG-TS hands each frame over as PES packets of its own, so
++    // its EOC then ends one buffer and the next frame's SOC starts the next: end it there.
++    if (pic_found && jpegxs->lcod > 0 && i == 0 && buf_size >= 2 &&
++        (uint16_t)state == JPEGXS_MARKER_EOC && AV_RB16(buf) == JPEGXS_MARKER_SOC) {
++        pc->frame_start_found = jpegxs->eoc_found = 0;
++        pc->state = -1;
++        return 0;
++    }
++
++    if (pic_found && jpegxs->lcod > 0 && buf_size > 0) {
++        int64_t end = jpegxs->lcod - jpegxs->frame_pos; // index of the byte after this frame's EOC
++        if (end > buf_size) {
++            for (int k = FFMAX(i, buf_size - 4); k < buf_size; k++)
++                state = (state << 8) | buf[k];
++            jpegxs->frame_pos += buf_size;
++            pc->frame_start_found = 1;
++            pc->state = state;
++            return END_NOT_FOUND;
++        }
++        if ((end >= 2 ? AV_RB16(buf + end - 2) :
++             end == 1 ? (state & 0xFF) << 8 | buf[0] : state & 0xFFFF) == JPEGXS_MARKER_EOC) {
++            pc->frame_start_found = jpegxs->eoc_found = 0;
++            pc->state = -1;
++            return end;
++        }
++        // Lcod does not point at an EOC: find this frame's end, and later ones, by their markers.
++        jpegxs->lcod = -1;
++        jpegxs->lcod_off = 1;
++        if (i == 0 && (uint16_t)state == JPEGXS_MARKER_EOC)
++            jpegxs->eoc_found = 1;
++    }
++
+     if (buf_size == 0) {
+         if (jpegxs->eoc_found) {
+             pc->frame_start_found = jpegxs->eoc_found = 0;
+@@ -84,6 +172,19 @@ static int jpegxs_find_frame_end(JPEGXSParseContext *jpegxs, const uint8_t *buf,
+         }
+ 
+         for(; i < buf_size; i++) {
++            // Only a byte after 0xFF can complete EOC (0xFF11), so jump from one 0xFF to the next
++            // rather than shifting every byte of the codestream through state.
++            if ((uint8_t)state != 0xFF) {
++                const uint8_t *ff = memchr(buf + i, 0xFF, buf_size - i);
++                if (!ff) {
++                    state = (state << 8) | buf[buf_size - 1];
++                    i = buf_size;
++                    break;
++                }
++                if (ff > buf + i)
++                    state = (state << 8) | ff[-1];
++                i = ff - buf;
++            }
+             state = (state << 8) | buf[i];
+             if ((uint16_t)state == JPEGXS_MARKER_EOC) {
+                 // EOC candidate
+@@ -94,6 +195,8 @@ static int jpegxs_find_frame_end(JPEGXSParseContext *jpegxs, const uint8_t *buf,
+         }
+     }
+ 
++    if (pic_found)
++        jpegxs->frame_pos += buf_size;
+     pc->frame_start_found = pic_found;
+     pc->state = state;
+     return END_NOT_FOUND;
